@@ -56,6 +56,7 @@ jobs:
             --instructions .github/review-instructions.md \
             --out review.md \
             --json-out review.json \
+            --inline-out inline.json \
           || printf '<!-- ai-review-bot -->\n## AI code review\n\nСкрипт ревью завершился с ошибкой, review пропущен.\n' > review.md
 
       - name: Upload review artifacts
@@ -66,6 +67,7 @@ jobs:
           path: |
             review.md
             review.json
+            inline.json
           if-no-files-found: ignore
 
       - name: Post comment
@@ -83,4 +85,45 @@ jobs:
               await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Post inline comments
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            // комментарии на строках — дополнение к общему комментарию: их ошибка не роняет workflow
+            try {
+              const inline = fs.existsSync('inline.json') ? JSON.parse(fs.readFileSync('inline.json', 'utf8')) : [];
+              const marker = '<!-- ai-review-inline -->';
+              const { owner, repo } = context.repo;
+              const pull_number = context.issue.number;
+              const commit_id = context.payload.pull_request.head.sha;
+
+              // убираем свои комментарии на строках от прошлого запуска, чтобы не было дублей
+              const old = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number });
+              for (const c of old.filter(c => c.user.type === 'Bot' && c.body.includes(marker))) {
+                await github.rest.pulls.deleteReviewComment({ owner, repo, comment_id: c.id });
+              }
+              if (!inline.length) {
+                core.info('Нет замечаний для строк кода');
+                return;
+              }
+
+              const body = `AI-ревью: ${inline.length} замечаний на строках кода. Итоговая таблица — в общем комментарии.`;
+              try {
+                await github.rest.pulls.createReview({ owner, repo, pull_number, commit_id, event: 'COMMENT', body, comments: inline });
+              } catch (e) {
+                // если GitHub не принял пачку (например, одна строка вне diff) — публикуем по одному
+                core.warning(`createReview: ${e.message}; публикую комментарии по одному`);
+                for (const c of inline) {
+                  try {
+                    await github.rest.pulls.createReviewComment({ owner, repo, pull_number, commit_id, path: c.path, line: c.line, side: c.side, body: c.body });
+                  } catch (e2) {
+                    core.warning(`${c.path}:${c.line}: ${e2.message}`);
+                  }
+                }
+              }
+            } catch (e) {
+              core.warning(`Комментарии на строках не опубликованы: ${e.message}`);
             }

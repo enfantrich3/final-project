@@ -29,6 +29,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 MARKER = "<!-- ai-review-bot -->"
+INLINE_MARKER = "<!-- ai-review-inline -->"
+# если модель ошиблась с номером строки, ищем ближайшую строку diff не дальше этого числа
+INLINE_SNAP_LINES = 3
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = os.environ.get("AI_REVIEW_MODEL", "nvidia/nemotron-3.5-super-vl:free")
@@ -108,6 +111,8 @@ class FileDiff:
     added: int = 0
     removed: int = 0
     binary: bool = False
+    # номера строк новой версии файла, которые видны в diff (на них GitHub разрешает комментарий)
+    commentable: set[int] = field(default_factory=set)
 
     @property
     def text(self) -> str:
@@ -115,25 +120,39 @@ class FileDiff:
 
 
 _HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def parse_diff(raw: str) -> list[FileDiff]:
     files: list[FileDiff] = []
     current: FileDiff | None = None
+    new_line = 0  # номер текущей строки в новой версии файла
+    in_hunk = False
     for line in raw.splitlines():
         m = _HEADER_RE.match(line)
         if m:
             current = FileDiff(path=m.group(2))
             files.append(current)
+            in_hunk = False
         if current is None:
             continue
         current.lines.append(line)
+        h = _HUNK_RE.match(line)
+        if h:
+            new_line, in_hunk = int(h.group(1)), True
+            continue
         if line.startswith("Binary files ") or line.startswith("GIT binary patch"):
             current.binary = True
         elif line.startswith("+") and not line.startswith("+++"):
             current.added += 1
+            if in_hunk:
+                current.commentable.add(new_line)
+                new_line += 1
         elif line.startswith("-") and not line.startswith("---"):
             current.removed += 1
+        elif in_hunk and line.startswith(" "):
+            current.commentable.add(new_line)
+            new_line += 1
     return files
 
 
@@ -481,6 +500,34 @@ def run(diff_path: Path, instructions_path: Path, agents_path: Path | None,
     return render_review(comments, files, skipped), comments
 
 
+def build_inline(comments: list[dict] | None, files: list[FileDiff]) -> list[dict]:
+    """Замечания для комментариев прямо на строках PR (вкладка Files changed).
+
+    GitHub принимает комментарий только на строку, видимую в diff. Если модель ошиблась
+    на пару строк, берём ближайшую видимую строку (не дальше INLINE_SNAP_LINES).
+    Замечания про весь файл (line = 0) и те, что не удалось привязать, остаются только
+    в общем комментарии.
+    """
+    by_path = {f.path: f for f in files}
+    result = []
+    for c in comments or []:
+        f = by_path.get(c["file"])
+        if f is None or not c["line"] or not f.commentable:
+            continue
+        line = c["line"]
+        if line not in f.commentable:
+            nearest = min(f.commentable, key=lambda n: abs(n - line))
+            if abs(nearest - line) > INLINE_SNAP_LINES:
+                continue
+            line = nearest
+        message = re.sub(rf"^\s*{re.escape(c['rule'])}\s*[:\-—]\s*", "", c["message"])  # без повтора кода правила
+        body = f"**{c['severity']} · {c['rule']}** — {message}"
+        if c["reason"]:
+            body += f"\n\n{c['reason']}"
+        result.append({"path": f.path, "line": line, "side": "RIGHT", "body": body + f"\n\n{INLINE_MARKER}"})
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--diff", required=True, type=Path)
@@ -488,6 +535,7 @@ def main() -> int:
     ap.add_argument("--agents", type=Path, default=Path("AGENTS.md"))
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--json-out", type=Path)
+    ap.add_argument("--inline-out", type=Path, help="файл с комментариями для строк PR")
     args = ap.parse_args()
 
     try:
@@ -502,6 +550,14 @@ def main() -> int:
     if args.json_out:
         args.json_out.write_text(json.dumps({"comments": comments}, ensure_ascii=False, indent=2),
                                  encoding="utf-8")
+    if args.inline_out:
+        try:
+            files, _ = filter_files(parse_diff(args.diff.read_text(encoding="utf-8", errors="replace")))
+            inline = build_inline(comments, files)
+        except Exception as e:  # inline-комментарии — дополнение, их ошибка не должна ронять ревью
+            print(f"inline comments skipped: {e!r}", file=sys.stderr)
+            inline = []
+        args.inline_out.write_text(json.dumps(inline, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0
 
 

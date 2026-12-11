@@ -147,5 +147,63 @@ class ContextTests(Base):
         self.assertIn("PasswordHash", cm.call_args[0][1])
         self.assertEqual([c["file"] for c in comments], ["RentalService/Controllers/A.cs"])
 
+
+INLINE_DIFF = """diff --git a/RentalService/Controllers/R.cs b/RentalService/Controllers/R.cs
+--- a/RentalService/Controllers/R.cs
++++ b/RentalService/Controllers/R.cs
+@@ -10,3 +10,4 @@ class R
+ context10
+-old11
++new11
++new12
+ context12
+"""
+
+
+class InlineTests(unittest.TestCase):
+    def files(self):
+        return r.parse_diff(INLINE_DIFF)
+
+    def test_commentable_lines_from_hunk(self):
+        f = self.files()[0]
+        self.assertEqual(f.commentable, {10, 11, 12, 13})
+
+    def comment(self, line, file="RentalService/Controllers/R.cs"):
+        return {"file": file, "line": line, "severity": "error", "rule": "SEC-1", "message": "m", "reason": "r"}
+
+    def test_exact_line(self):
+        inline = r.build_inline([self.comment(11)], self.files())
+        self.assertEqual(inline[0]["line"], 11)
+        self.assertEqual(inline[0]["side"], "RIGHT")
+        self.assertIn("SEC-1", inline[0]["body"])
+        self.assertIn(r.INLINE_MARKER, inline[0]["body"])
+
+    def test_rule_prefix_not_repeated(self):
+        c = self.comment(11)
+        c["message"] = "SEC-1: склейка строк в SQL"
+        body = r.build_inline([c], self.files())[0]["body"]
+        self.assertTrue(body.startswith("**error · SEC-1** — склейка строк в SQL"))
+
+    def test_snap_to_nearest_line(self):
+        inline = r.build_inline([self.comment(15)], self.files())
+        self.assertEqual(inline[0]["line"], 13)
+
+    def test_skip_far_line_whole_file_and_unknown_file(self):
+        comments = [self.comment(40), self.comment(0), self.comment(11, file="Other.cs")]
+        self.assertEqual(r.build_inline(comments, self.files()), [])
+
+    def test_main_writes_inline_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        d, instr, out, inl = tmp / "d.txt", tmp / "i.md", tmp / "o.md", tmp / "inline.json"
+        d.write_text(INLINE_DIFF, encoding="utf-8")
+        instr.write_text("rules", encoding="utf-8")
+        payload = '{"comments": [{"file": "RentalService/Controllers/R.cs", "line": 12, "severity": "warning", "rule": "BUG-4", "message": "m", "reason": "r"}]}'
+        argv = ["x", "--diff", str(d), "--instructions", str(instr), "--out", str(out), "--inline-out", str(inl)]
+        with mock.patch("sys.argv", argv), mock.patch.object(r, "call_model", return_value=payload):
+            self.assertEqual(r.main(), 0)
+        import json
+        data = json.loads(inl.read_text(encoding="utf-8"))
+        self.assertEqual([(c["path"], c["line"]) for c in data], [("RentalService/Controllers/R.cs", 12)])
+
 if __name__ == "__main__":
     unittest.main()
