@@ -43,7 +43,10 @@ FALLBACK_MODEL = os.environ.get("AI_REVIEW_FALLBACK_MODEL", "openrouter/free")
 MAX_CHANGED_LINES = int(os.environ.get("AI_REVIEW_MAX_LINES", "800"))
 MAX_FILES = int(os.environ.get("AI_REVIEW_MAX_FILES", "25"))
 
-REQUEST_TIMEOUT_SEC = float(os.environ.get("AI_REVIEW_TIMEOUT", "240"))
+REQUEST_TIMEOUT_SEC = float(os.environ.get("AI_REVIEW_TIMEOUT", "420"))
+# Лимит длины ответа. Модели сначала "думают", и размышления тоже входят в лимит:
+# с 16000 ответ обрезался. У nemotron-3.5-super максимум 131072.
+MAX_OUTPUT_TOKENS = int(os.environ.get("AI_REVIEW_MAX_TOKENS", "64000"))
 
 # Неизменённые файлы, которые отправляются модели для справки (описание моделей данных).
 # Без них модель не знает, например, что у User есть PasswordHash, и не видит утечку
@@ -261,7 +264,7 @@ def _request_openrouter(api_key: str, model: str, system: str, user: str) -> str
         },
         # отправлять только тем провайдерам, которые поддерживают response_format
         "provider": {"require_parameters": True},
-        "max_tokens": 16000,
+        "max_tokens": MAX_OUTPUT_TOKENS,
     }
     req = urllib.request.Request(
         OPENROUTER_URL,
